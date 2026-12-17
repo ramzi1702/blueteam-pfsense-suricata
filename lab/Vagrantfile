@@ -1,0 +1,112 @@
+# -*- mode: ruby -*-
+Vagrant.configure("2") do |config|
+  config.vm.box_check_update = false
+
+  config.vm.provider "libvirt" do |lv|
+    lv.uri = "qemu:///system"
+    lv.driver = "kvm"
+    lv.memory = 512
+    lv.cpus = 1
+  end
+
+  # ---------------- pfSense (Firewall + IPS) ----------------
+  # nic0 (auto) : management vagrant-libvirt (accès internet pour mises à jour)
+  # nic1        : WAN  -> net-wan (10.10.10.0/24), pfSense = 10.10.10.1
+  # nic2        : LAN  -> net-firewall-lan (10.20.1.0/24), pfSense = 10.20.1.254
+  config.vm.define "pfsense" do |m|
+    m.vm.box = "pfsense-ce-v6"
+    m.vm.hostname = "pfsense"
+
+    m.vm.communicator = "ssh"
+    m.ssh.username = "vagrant"
+    m.ssh.insert_key = false
+    m.ssh.shell = "/bin/sh"
+
+    m.vm.synced_folder ".", "/vagrant", disabled: true
+
+    m.vm.network "private_network", ip: "10.10.10.1",
+      libvirt__network_name: "net-wan",
+      libvirt__forward_mode: "none",
+      libvirt__dhcp_enabled: false
+
+    m.vm.network "private_network", ip: "10.20.1.254",
+      libvirt__network_name: "net-firewall-lan",
+      libvirt__forward_mode: "none",
+      libvirt__dhcp_enabled: false
+
+    m.vm.provider "libvirt" do |lv|
+      lv.memory = 2048
+      lv.cpus = 2
+      lv.nic_model_type = "e1000"
+    end
+
+    m.vm.provision "shell",
+      path: "provision-pfsense-suricata.sh",
+      privileged: true
+  end
+  config.vm.define "attacker" do |m|
+    m.vm.box = "kalilinux/rolling"
+    m.vm.hostname = "attacker"
+    m.vm.network "private_network", ip: "10.10.10.10",
+      libvirt__network_name: "net-wan",
+      libvirt__forward_mode: "none",
+      libvirt__dhcp_enabled: false
+    m.vm.provider "libvirt" do |lv|
+      lv.memory = 2048
+      lv.cpus = 2
+    end
+    m.vm.provision "shell", inline: <<-SH
+      apt-get update -y
+      apt-get install -y --no-install-recommends seclists dnsutils nmap hydra nikto curl || true
+
+      ip link set eth1 up
+      ip addr flush dev eth1
+      ip addr add 10.10.10.10/24 dev eth1
+
+      ip route replace 10.20.1.0/24 via 10.10.10.1 dev eth1
+    SH
+  end
+  config.vm.define "legitimate" do |m|
+    m.vm.box = "debian/bookworm64"
+    m.vm.hostname = "legitimate"
+
+    m.vm.network "private_network", ip: "10.10.10.20",
+      libvirt__network_name: "net-wan",
+      libvirt__forward_mode: "none",
+      libvirt__dhcp_enabled: false
+
+    m.vm.provision "shell", inline: <<-SH
+      set -e
+
+      apt-get update
+      apt-get install -y curl netcat-openbsd nmap openssh-client
+
+      # Interface lab externe
+      ip link set eth1 up
+      ip addr flush dev eth1
+      ip addr add 10.10.10.20/24 dev eth1
+
+      # Les réseaux internes doivent être joints via pfSense
+      ip route replace 10.20.1.0/24 via 10.10.10.1 dev eth1
+    SH
+  end
+  config.vm.define "vm1" do |m|
+    m.vm.box = "debian/bookworm64"
+    m.vm.hostname = "vm1"
+    m.vm.network "private_network", ip: "10.20.1.10",
+      libvirt__network_name: "net-firewall-lan",
+      libvirt__forward_mode: "none", libvirt__dhcp_enabled: false
+    m.vm.provision "shell", path: "provision-vm1.sh"
+  end
+
+  config.vm.define "vm2" do |m|
+    m.vm.box = "debian/bookworm64"
+    m.vm.hostname = "vm2"
+    m.vm.network "private_network", ip: "10.20.1.11",
+      libvirt__network_name: "net-firewall-lan",
+      libvirt__forward_mode: "none", libvirt__dhcp_enabled: false
+    m.vm.provision "shell", path: "provision-vm2.sh"
+  end
+
+  config.vm.synced_folder ".", "/vagrant", type: "rsync"
+end
